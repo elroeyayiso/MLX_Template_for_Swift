@@ -36,8 +36,8 @@ class ChatViewModel: ObservableObject {
     @Published private(set) var currentModelID: String = "ShukraJaliya/BLUECOMPUTER.2"
     @Published var isModelLoading: Bool = true
     @Published var isEmbedModelLoading: Bool = true
-    @Published var modelLoadProgress: Foundation.Progress? = nil
-    @Published var embedModelProgress: Foundation.Progress? = nil
+    @Published var modelLoadProgress:  Progress? = nil
+    @Published var embedModelProgress:  Progress? = nil
     @Published var embedderModel: MLXEmbedders.ModelContainer?
     @Published var isTraining: Bool = false
     @Published var trainingProgress: Double? = nil
@@ -77,8 +77,8 @@ class ChatViewModel: ObservableObject {
         Task {
             self.isModelLoading = true
             self.isEmbedModelLoading = true
-            let progress = Foundation.Progress(totalUnitCount: 100)
-            let embedProgress = Foundation.Progress(totalUnitCount: 100)
+            let progress =  Progress(totalUnitCount: 100)
+            let embedProgress =  Progress(totalUnitCount: 100)
             self.modelLoadProgress = progress
             self.embedModelProgress = embedProgress
             
@@ -110,7 +110,7 @@ class ChatViewModel: ObservableObject {
         // Reset state on main actor (we're already @MainActor)
         isModelLoading = true
         isReady = false
-        modelLoadProgress = Foundation.Progress(totalUnitCount: 100)
+        modelLoadProgress =  Progress(totalUnitCount: 100)
 
         do {
             let model = try await loadModel(id: modelID, progressHandler: { [weak self] prog in
