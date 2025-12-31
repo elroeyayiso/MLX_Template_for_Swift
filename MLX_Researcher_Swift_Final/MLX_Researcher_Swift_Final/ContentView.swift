@@ -74,6 +74,8 @@ struct ContentView: View {
     
     @State private var thinkingStartDate: Date? = nil
     @State private var thinkingElapsed: Int = 0
+    @State private var showSaveAdapterSheet = false
+    @State private var newAdapterName: String = ""
 
     // Upload tab state
     @State private var showPDFImporter = false
@@ -206,6 +208,7 @@ struct ContentView: View {
         }
         .tabViewStyle(.sidebarAdaptable)
         .onAppear {
+            vm.reloadSavedAdapters()
             if ChatUISessions.isEmpty {
                 let newSession = ChatUISession(
                     id: UUID(),
@@ -247,16 +250,14 @@ struct ContentView: View {
     // MARK: - Model Picker View
     private var modelPickerView: some View {
         VStack(spacing: 24) {
-            Spacer()
-            
             Image("Logo")
                 .resizable()
                 .aspectRatio(contentMode: .fit)
-                .frame(width: 100, height: 100)
+                .frame(width: 84, height: 84)
                 .shadow(radius: 8)
-            
+
             HStack(alignment: .top, spacing: 24) {
-                // Left: existing model selection UI
+                // Left: course/model selection stack
                 VStack(spacing: 16) {
                     Image(systemName: "cpu")
                         .font(.system(size: 50))
@@ -265,48 +266,74 @@ struct ContentView: View {
                     VStack(spacing: 8) {
                         Text("Select course")
                             .font(.title2.bold())
-                        Text("Choose a course for your conversation")
+                        Text("Choose an AI model for your conversation")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
                     }
 
-                    Picker(selectedCourseKey.isEmpty ? displayNameFor(boundModel.wrappedValue) : selectedCourseKey, selection: $selectedCourseKey) {
-                        ForEach(Array(allModelOptions.enumerated()), id: \.offset) { _, option in
-                            // Use the visible name as a unique selection key
-                            Text(option.name).tag(option.name)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .frame(maxWidth: 200)
-                    .onChange(of: selectedCourseKey) { newKey in
-                        if let chosen = allModelOptions.first(where: { $0.name == newKey }) {
-                            let id = chosen.id
-                            if boundModel.wrappedValue != id {
-                                boundModel.wrappedValue = id
-                                vm.selectModel(id)
+                    HStack(spacing: 12) {
+                        Text(selectedCourseKey.isEmpty ? displayNameFor(boundModel.wrappedValue) : selectedCourseKey)
+                            .font(.body)
+                            .frame(width: 160, alignment: .trailing)
+
+                        Picker("", selection: boundModel) {
+                            // 1) Built-in courses
+                            ForEach(modelOptions, id: \.id) { option in
+                                Text(option.name).tag(option.id)
+                            }
+
+                            // 2) User-added aliases (saved PDFs) — keep these right after built-ins
+                            ForEach(customModelOptions, id: \.id) { option in
+                                Text(option.name).tag(option.id)
+                            }
+
+                            // 3) Existing adapters section (training/adapters remain intact)
+                            if !vm.savedAdapters.isEmpty {
+                                Text("— Adapters —").disabled(true)
+                            }
+                            ForEach(vm.savedAdapters, id: \.self) { name in
+                                Text(name).tag("adapter:\(name)")
+                                    .contextMenu {
+                                        Button(role: .destructive) { vm.deleteAdapter(named: name) } label: {
+                                            Label("Delete Adapter", systemImage: "trash")
+                                        }
+                                    }
                             }
                         }
-                        if let sessionID = selectedSessionID,
-                           let index = ChatUISessions.firstIndex(where: { $0.id == sessionID }) {
-                            ChatUISessions[index].alias = newKey
+                        .pickerStyle(.menu)
+                        .frame(maxWidth: 220)
+                        .onChange(of: boundModel.wrappedValue) { newModelID in
+                            if newModelID.hasPrefix("adapter:") {
+                                let adapterName = String(newModelID.dropFirst("adapter:".count))
+                                Task { await vm.applyAdapter(named: adapterName) }
+                                selectedCourseKey = displayNameFor(newModelID)
+                            } else {
+                                vm.selectModel(newModelID)
+                                selectedCourseKey = displayNameFor(newModelID)
+                            }
+                            if let sessionID = selectedSessionID,
+                               let index = ChatUISessions.firstIndex(where: { $0.id == sessionID }) {
+                                ChatUISessions[index].alias = selectedCourseKey
+                                ChatUISessions[index].model = newModelID
+                            }
                         }
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .top)
+                .frame(maxWidth: 420, alignment: .topLeading)
+                .layoutPriority(1)
 
-                // Right: compact uploader view
+                // Right: the uploader itself (compact card)
                 courseUploaderMiniView
                     .frame(maxWidth: 360)
             }
-            
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .center)
         }
-        .padding()
+        .frame(maxWidth: 900)
         .navigationTitle("Course Selection")
     }
-    
-    // MARK: - Compact Course Uploader (for side-by-side in Model Picker)
+
+    // MARK: - Upload + Save (keeps training + adapter features)
     private var courseUploaderMiniView: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Upload Course PDF")
@@ -315,7 +342,7 @@ struct ContentView: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .fill(isDropTargeted ? Color.blue.opacity(0.15) : Color.gray.opacity(0.12))
-                    .frame(height: 160)
+                    .frame(width: 260, height: 160)
                     .overlay {
                         VStack(spacing: 8) {
                             if let name = selectedPDFName {
@@ -367,50 +394,102 @@ struct ContentView: View {
                         return true
                     }
             }
-            TextField("Course name (alias)", text: $newCourseName)
-                .textFieldStyle(.roundedBorder)
-            
-            Button("Save") {
-                let fixedID = "ShukraJaliya/general"
-                let trimmed = newCourseName.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { return }
 
-                // Only add if an identical alias for the same fixed id does not already exist
-                if !customModelOptions.contains(where: { $0.id == fixedID && $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
-                    customModelOptions.append(ModelOption(id: fixedID, name: trimmed))
+            // Save to Courses: force GENERAL model with RAG (no adapter id), add alias mapped to GENERAL
+            HStack(spacing: 12) {
+                Button {
+                    // Require a PDF to be chosen for RAG
+                    guard let pdfURL = vm.currentRAGPDFURL else { return }
+
+                    // Derive a friendly course name from field or filename
+                    let defaultName = pdfURL.deletingPathExtension().lastPathComponent
+                    let friendlyName = (newCourseName.isEmpty ? defaultName : newCourseName)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !friendlyName.isEmpty else { return }
+
+                    Task { @MainActor in
+                        let fixedID = "ShukraJaliya/general"
+                        print("[RAG Save] Alias=\(friendlyName). Forcing base model: \(fixedID)")
+
+                        // Ensure alias appears in picker mapped to the general model id
+                        if !customModelOptions.contains(where: { $0.id == fixedID && $0.name.caseInsensitiveCompare(friendlyName) == .orderedSame }) {
+                            customModelOptions.append(ModelOption(id: fixedID, name: friendlyName))
+                        }
+
+                        // Switch selection to the general base model
+                        selectedCourseKey = friendlyName
+                        selectedModel = fixedID
+                        if let sessionID = selectedSessionID,
+                           let index = ChatUISessions.firstIndex(where: { $0.id == sessionID }) {
+                            ChatUISessions[index].alias = friendlyName
+                            ChatUISessions[index].model = fixedID
+                        }
+
+                        // Tell the VM to select the general model; keep RAG PDF as-is
+                        vm.selectModel(fixedID)
+                        print("[RAG Save] Using general model with RAG PDF=\(vm.currentRAGPDFURL?.lastPathComponent ?? "none") and alias=\(friendlyName)")
+
+                        // Clear alias field after save
+                        newCourseName = ""
+                    }
+                } label: {
+                    Label("Save to Courses", systemImage: "tray.and.arrow.down")
                 }
+                .buttonStyle(.borderedProminent)
+                .disabled(selectedPDFName == nil || vm.currentRAGPDFURL == nil)
 
-                // Select the fixed model id and trigger model selection if needed
-                if boundModel.wrappedValue != fixedID {
-                    boundModel.wrappedValue = fixedID
-                    vm.selectModel(fixedID)
+                if vm.currentRAGPDFURL != nil {
+                    Text("Ready to save")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                // Keep the picker title in sync with the new alias
-                selectedCourseKey = trimmed
-                
-                let newSession = ChatUISession(
-                    id: UUID(),
-                    model: selectedModel,
-                    messages: [],
-                    created: Date(),
-                    alias: trimmed
-                )
-                
-                ChatUISessions.insert(newSession, at: 0)
-                selectedSessionID = newSession.id
-                vm.messages = []
-                vm.input = ""
-                selectedCourseKey = newSession.alias
-
-                // Clear the field after saving
-                newCourseName = ""
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(newCourseName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-            Text("Drag & drop or tap to select a PDF. It will be used for RAG.")
-                .font(.caption)
-                .foregroundColor(.secondary)
+            // Training controls (kept)
+            VStack(spacing: 8) {
+                if selectedPDFName != nil {
+                    Button(action: { vm.trainFromCurrentPDF() }) {
+                        Label("Train from Uploaded PDF", systemImage: "hammer")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(vm.isTraining)
+
+                    if vm.isTraining {
+                        Text(
+                            vm.trainingProgress != nil
+                            ? "Training model (LoRA)…"
+                            : (vm.didFinishExtraction ? "Preparing training data…" : "Extracting content…")
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                        if let progress = vm.trainingProgress {
+                            VStack(spacing: 6) {
+                                ProgressView(value: progress, total: 1.0) {
+                                    Text("Progress…")
+                                }
+                                .frame(width: 200)
+                                Text("\(Int(progress * 100))%")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else {
+                            ProgressView { Text("Please Wait..") }
+                                .frame(width: 200)
+                        }
+                    }
+
+                    // Keep existing "Save Trained Adapter" sheet
+                    Button(action: {
+                        showSaveAdapterSheet = true
+                    }) {
+                        Label("Save Trained Adapter", systemImage: "square.and.arrow.down")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(vm.isTraining)
+                }
+            }
+
         }
         .fileImporter(isPresented: $showPDFImporter,
                       allowedContentTypes: [.pdf],
@@ -428,27 +507,57 @@ struct ContentView: View {
                 print("fileImporter error: \(error.localizedDescription)")
             }
         }
+        .sheet(isPresented: $showSaveAdapterSheet) {
+            NavigationStack {
+                Form {
+                    Section("Adapter Name") {
+                        TextField("e.g. DataActivism_v1", text: $newAdapterName)
+                    }
+
+                    Section {
+                        Button("Save") {
+                            let name = newAdapterName
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !name.isEmpty else { return }
+                            Task {
+                                await vm.saveCurrentAdapters(named: name)
+                            }
+                            newAdapterName = ""
+                            showSaveAdapterSheet = false
+                        }
+                        .disabled(newAdapterName
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                            .isEmpty)
+
+                        Button("Cancel", role: .cancel) {
+                            showSaveAdapterSheet = false
+                        }
+                    }
+                }
+                .navigationTitle("Save Adapter")
+            }
+        }
     }
-    
+
     private var modelLoadingOverlay: some View {
         Group {
             if vm.isModelLoading {
                 ZStack {
                     Color.black.opacity(0.6)
                         .ignoresSafeArea()
-                    
+
                     VStack(spacing: 20) {
                         Image("Logo")
                             .resizable()
                             .aspectRatio(contentMode: .fit)
                             .frame(width: 80, height: 80)
                             .shadow(radius: 10)
-                        
+
                         if let progress = vm.modelLoadProgress {
                             VStack(spacing: 12) {
                                 Text("Loading Course...")
                                     .font(.title3.bold())
-                                
+
                                 ProgressView(value: progress.fractionCompleted) {
                                     Text("\(Int(progress.fractionCompleted * 100))%")
                                         .font(.caption)
@@ -462,13 +571,13 @@ struct ContentView: View {
                             VStack(spacing: 12) {
                                 Text("Loading Course...")
                                     .font(.title3.bold())
-                                
+
                                 ProgressView()
                                     .progressViewStyle(.circular)
                                     .scaleEffect(1.2)
                             }
                         }
-                        
+
                         Text("Please wait...")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
@@ -486,24 +595,24 @@ struct ContentView: View {
             }
         }
     }
-    
+
     private var embeddermodelLoadingOverlay: some View {
         Group {
             if vm.isEmbedModelLoading {
                 ZStack {
                     Color.black.opacity(0.6)
                         .ignoresSafeArea()
-                    
+
                     VStack(spacing: 20) {
                         Image(systemName: "doc.text.magnifyingglass")
                             .font(.system(size: 60))
                             .foregroundStyle(.blue.gradient)
-                        
+
                         if let progress = vm.embedModelProgress {
                             VStack(spacing: 12) {
                                 Text("Loading Embedder...")
                                     .font(.title3.bold())
-                                
+
                                 ProgressView(value: progress.fractionCompleted) {
                                     Text("\(Int(progress.fractionCompleted * 100))%")
                                         .font(.caption)
@@ -517,13 +626,13 @@ struct ContentView: View {
                             VStack(spacing: 12) {
                                 Text("Loading Embedder...")
                                     .font(.title3.bold())
-                                
+
                                 ProgressView()
                                     .progressViewStyle(.circular)
                                     .scaleEffect(1.2)
                             }
                         }
-                        
+
                         Text("Preparing embeddings...")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
@@ -755,7 +864,119 @@ struct ContentView: View {
             }
         }
     }
+
     
+    private struct UploadDropTarget: View {
+        let side: CGFloat
+        @Binding var isDropTargeted: Bool
+        let selectedPDFName: String?
+        let onTap: () -> Void
+        let onURLPicked: (URL) -> Void
+
+        var body: some View {
+            let background = isDropTargeted ? Color.blue.opacity(0.2) : Color.gray.opacity(0.15)
+
+            return ZStack {
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .fill(background)
+                    .frame(width: side, height: side)
+                    .overlay {
+                        VStack(spacing: 10) {
+                            if let name = selectedPDFName {
+                                Text(name)
+                                    .font(.headline)
+                                    .multilineTextAlignment(.center)
+                                    .lineLimit(2)
+                                    .padding(.horizontal, 16)
+                            } else {
+                                Image(systemName: "arrow.up.doc")
+                                    .font(.system(size: 48, weight: .regular))
+                                    .foregroundColor(.secondary)
+                                Text("Upload PDF")
+                                    .font(.headline)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .padding()
+                    }
+                    .contentShape(Rectangle())
+            }
+            .onTapGesture { onTap() }
+            .onDrop(of: [UTType.fileURL], isTargeted: $isDropTargeted) { providers in
+                guard let provider = providers.first else { return false }
+
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, error in
+                    if let error = error {
+                        print("Drop error: \(error.localizedDescription)")
+                        return
+                    }
+
+                    if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+                        Task { @MainActor in
+                            onURLPicked(url)
+                            print("Drop: using file \(url.path)")
+                        }
+                    } else if let url = item as? URL {
+                        Task { @MainActor in
+                            onURLPicked(url)
+                            print("Drop: using file \(url.path)")
+                        }
+                    } else {
+                        print("Drop: unsupported item \(String(describing: item))")
+                    }
+                }
+
+                return true
+            }
+        }
+    }
+
+    private struct TrainingControls: View {
+        let selectedPDFName: String?
+        let isTraining: Bool
+        let trainingProgress: Double?
+        let didFinishExtraction: Bool
+        let onTrain: () -> Void
+
+        var body: some View {
+            VStack(spacing: 12) {
+                if selectedPDFName != nil {
+                    Button(action: { onTrain() }) {
+                        Label("Train from Uploaded PDF", systemImage: "hammer")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isTraining)
+
+                    if isTraining {
+                        Text(
+                            trainingProgress != nil
+                            ? "Training model (LoRA)…"
+                            : (didFinishExtraction ? "Preparing training data…" : "Extracting content…")
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                        
+                        if let progress = trainingProgress {
+                            VStack(spacing: 8) {
+                                ProgressView(value: progress, total: 1.0) {
+                                    Text("Progress...")
+                                }
+                                .frame(width: 220)
+                                Text("\(Int(progress * 100))%")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else {
+                            ProgressView { Text("Please Wait..") }
+                                .frame(width: 220)
+                        }
+                    }
+                }
+            }
+            .padding(.top, 16)
+        }
+    }
     
     // MARK: - History View
     private var historyView: some View {
@@ -1000,8 +1221,8 @@ struct ContentView: View {
         }
         .navigationTitle("Settings")
     #endif
-    }
-}
+    } // end settingsView platform conditions
+} // End of ContentView
 
 // Message bubble
 struct MessageBubble: View {
