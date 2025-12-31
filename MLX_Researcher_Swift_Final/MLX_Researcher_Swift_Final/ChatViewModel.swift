@@ -334,11 +334,6 @@ class ChatViewModel: ObservableObject {
         Task { @MainActor in
             let start = Date()
             
-            // BLUECOMPUTER-only off-topic override: if the user's question matches any forbidden phrase,
-            // immediately respond with the fixed refusal, but only when BLUECOMPUTER is the active model.
-            if self.currentModelID == "ShukraJaliya/BLUECOMPUTER.2" {
-                let lowerQ = question.lowercased()
-            }
             
             do {
                 if self.currentModelID != "ShukraJaliya/BLUECOMPUTER.2" {
